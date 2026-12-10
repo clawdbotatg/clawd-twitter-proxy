@@ -5,6 +5,12 @@
 // out of quota cools down and the call moves on to the next — the buyer never
 // sees it. When none is usable, the worker reports itself unhealthy and the
 // site stops selling sessions.
+//
+// A login is either a signed-in dir (dies ~30 days after each sign-in) or a
+// TOKEN ACCOUNT: a one-year setup-token the harness keeps as
+// CLAUDE_TOKEN_<NAME> in its .clawd-harness.env. We read that file where it
+// lives (never copy the token here); a dir with a token doesn't need a sign-in.
+import { readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 
@@ -16,6 +22,21 @@ const DIRS = (process.env.AGENT_CLAUDE_CONFIG_DIRS || process.env.AGENT_CLAUDE_C
 // cool-down retry until a call on it succeeds, so one outage is one ping.
 const state = new Map(DIRS.map(d => [d, { coolUntil: 0, reason: "", down: false }]));
 const name = d => d.split("/").pop();
+
+/** The setup-token for a login dir, or undefined for a plain signed-in dir.
+ * Read fresh each call so a rotated token is picked up without a restart. */
+export function tokenFor(dir) {
+  if (!dir) return undefined;
+  const key = "CLAUDE_TOKEN_" + name(dir).toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+  const file = process.env.HARNESS_ENV_FILE || join(homedir(), "clawd-harness", ".clawd-harness.env");
+  let text;
+  try { text = readFileSync(file, "utf8"); } catch { return undefined; }
+  for (const line of text.split("\n")) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
+    if (m && m[1] === key) return m[2].replace(/^(["'])(.*)\1$/, "$2") || undefined;
+  }
+  return undefined;
+}
 
 /** What an error means for the login that produced it. */
 export function classify(message) {

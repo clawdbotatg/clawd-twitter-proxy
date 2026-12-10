@@ -12,7 +12,7 @@ import { spawn } from "child_process";
 import { mkdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { withAccount } from "./accounts.mjs";
+import { withAccount, tokenFor } from "./accounts.mjs";
 import { telegram } from "./clawdtwitter.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -44,6 +44,10 @@ export function childEnv(configDir) {
   // Which subscription login to bill (a ~/.clawd-accounts/<name> dir).
   const dir = configDir ?? process.env.AGENT_CLAUDE_CONFIG_DIR;
   if (dir) env.CLAUDE_CONFIG_DIR = dir;
+  // A token account's own subscription token: the one credential the child
+  // gets, and only because it can't run without it. It has no tools to read it.
+  const token = tokenFor(dir);
+  if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token;
   return env;
 }
 

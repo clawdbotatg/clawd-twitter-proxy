@@ -4,6 +4,9 @@ import { guardFreeText, guardTweet } from "../worker/guard.mjs";
 import { buildPrompt, parseOutput } from "../worker/agent.mjs";
 import { parseVerdict } from "../worker/safety.mjs";
 import { childEnv, claudeArgs } from "../worker/claude.mjs";
+import { mkdtempSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 
 test("guard: length, hashtags, links, addresses", () => {
   assert.ok(guardTweet("the slot machines left. the rails stayed. 🦞").ok);
@@ -90,6 +93,15 @@ test("the agent child is isolated: no tools, no inherited secrets", () => {
   assert.deepEqual(Object.keys(env).filter(k => /KEY|SECRET|TOKEN/.test(k)), []);
   assert.equal(env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1");
   assert.equal(env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
+  // A token account adds exactly one credential: that login's own token.
+  const dir = mkdtempSync(join(tmpdir(), "btt-"));
+  writeFileSync(join(dir, "env"), "CLAUDE_TOKEN_OTHER=not-mine\nCLAUDE_TOKEN_MY_ACCT='tok-1'\n");
+  process.env.HARNESS_ENV_FILE = join(dir, "env");
+  const tenv = childEnv("/accounts/my-acct");
+  assert.equal(tenv.CLAUDE_CODE_OAUTH_TOKEN, "tok-1");
+  assert.deepEqual(Object.keys(tenv).filter(k => /KEY|SECRET|TOKEN/.test(k)), ["CLAUDE_CODE_OAUTH_TOKEN"]);
+  assert.ok(!Object.values(tenv).includes("leak-me") && !Object.values(tenv).includes("not-mine"));
+  assert.equal(childEnv("/accounts/signed-in").CLAUDE_CODE_OAUTH_TOKEN, undefined);
   const args = claudeArgs("/x.md");
   assert.equal(args[args.indexOf("--tools") + 1], "");
   assert.ok(args.includes("--strict-mcp-config"));
