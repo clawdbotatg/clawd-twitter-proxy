@@ -14,6 +14,7 @@ import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { withAccount, tokenFor } from "./accounts.mjs";
 import { telegram } from "./clawdtwitter.mjs";
+import { redactSecrets } from "./guard.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const AGENT_DIR = join(HERE, "..", "agent");
@@ -93,6 +94,8 @@ function runClaudeOn(configDir, systemPromptFile, prompt, appendFile, images) {
     child.stdout.on("data", d => (out += d));
     child.stderr.on("data", d => (err += d));
     child.on("error", e => { clearTimeout(timer); reject(e); });
+    // Errors travel to the log, Telegram and the buyer: never with a token in them.
+    const fail = msg => reject(new Error(redactSecrets(msg)));
     child.on("close", code => {
       clearTimeout(timer);
       let d;
@@ -102,10 +105,10 @@ function runClaudeOn(configDir, systemPromptFile, prompt, appendFile, images) {
           : JSON.parse(out);
         if (!d) throw new Error("no result");
       } catch {
-        return reject(new Error(`claude exited ${code}: ${(err || out).slice(0, 300)}`));
+        return fail(`claude exited ${code}: ${(err || out).slice(0, 300)}`);
       }
       if (d.is_error || typeof d.result !== "string") {
-        return reject(new Error(`claude error: ${String(d.result || d.subtype || err).slice(0, 300)}`));
+        return fail(`claude error: ${String(d.result || d.subtype || err).slice(0, 300)}`);
       }
       resolve(d.result);
     });

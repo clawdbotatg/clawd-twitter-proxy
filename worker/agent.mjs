@@ -2,7 +2,7 @@
 // record in the database is the only transcript) and ask clawd for a reply + draft.
 import { join } from "path";
 import { AGENT_DIR, runClaude } from "./claude.mjs";
-import { guardTweet } from "./guard.mjs";
+import { guardTweet, redactSecrets } from "./guard.mjs";
 import { existsSync } from "fs";
 import { todaysContext } from "./clawdtwitter.mjs";
 
@@ -43,10 +43,10 @@ function tag(text, name) {
 }
 
 /** Chat replies go straight to a stranger: scrub anything that looks like an
- * email or a local path (the model's context holds the account's email and
+ * email, a local path or a secret key (the model's context holds the account's email and
  * a working directory). Drafts are guarded separately. */
 export function scrubReply(s) {
-  return String(s)
+  return redactSecrets(s)
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+/g, "[redacted]")
     .replace(/(?:\/Users|\/private|\/home|\/tmp|\/opt|~)\/[^\s"'`)]+/g, "[redacted]");
 }

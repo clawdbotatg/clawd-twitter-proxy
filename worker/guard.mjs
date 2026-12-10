@@ -74,8 +74,14 @@ const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+/;
 const BASE58_ADDR_RE = /\b[1-9A-HJ-NP-Za-km-z]{32,44}\b/;
 const BECH32_RE = /\b(bc1|ltc1|cosmos1|tb1)[02-9ac-hj-np-z]{20,}\b/i;
 
+// API-key / token shapes (Anthropic, OpenAI, GitHub, Slack, AWS, JWT). The
+// agent has no way to read one, so a match means something is badly wrong.
+export const SECRET_RE = /\bsk-[A-Za-z0-9_-]{16,}|\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/;
+export const redactSecrets = s => String(s).replace(new RegExp(SECRET_RE.source, "g"), "[redacted]");
+
 function contentProblems(text) {
   const problems = [];
+  if (SECRET_RE.test(text)) problems.push("contains something shaped like a secret key");
   if (EMAIL_RE.test(text)) problems.push("contains an email address");
   if (BASE58_ADDR_RE.test(text) || BECH32_RE.test(text)) problems.push("contains a non-Ethereum crypto address");
   return problems;
