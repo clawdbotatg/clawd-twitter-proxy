@@ -10,7 +10,8 @@
 // TOKEN ACCOUNT: a one-year setup-token the harness keeps as
 // CLAUDE_TOKEN_<NAME> in its .clawd-harness.env. We read that file where it
 // lives (never copy the token here); a dir with a token doesn't need a sign-in.
-import { readFileSync } from "fs";
+import { createHash } from "crypto";
+import { readFileSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 
@@ -96,3 +97,39 @@ export async function withAccount(fn, onSwitch) {
 }
 
 export const accountNames = () => DIRS.map(name);
+
+/** A "say it again" timer: due(now) is true at most once per `everyMs`.
+ * reset() starts the wait over (call it when the first alert goes out). */
+export function reminder(everyMs) {
+  let last = 0;
+  return { due(now = Date.now()) { if (now - last < everyMs) return false; last = now; return true; }, reset(now = Date.now()) { last = now; } };
+}
+
+// Setup-tokens last a year and carry no readable expiry, so we remember when
+// we first saw each one (by a short hash, never the token) and count from
+// there. Tokens already in place when this shipped could be as old as the day
+// token accounts were introduced, so they count from then: early, never late.
+const TOKEN_LIFE_DAYS = 365;
+const OLDEST_TOKEN = Date.parse("2026-10-06T00:00:00Z");
+const DAY = 24 * 60 * 60 * 1000;
+
+/** Days left on each token login: [{ name, daysLeft }]. `stateFile` keeps the
+ * first-seen dates; a replaced token starts a fresh year. */
+export function tokenDaysLeft(stateFile, now = Date.now()) {
+  let seen, first = false;
+  try { seen = JSON.parse(readFileSync(stateFile, "utf8")); } catch { seen = {}; first = true; }
+  const out = [];
+  let changed = false;
+  for (const dir of DIRS) {
+    const token = tokenFor(dir);
+    if (!token) continue;
+    const fp = createHash("sha256").update(token).digest("hex").slice(0, 12);
+    if (seen[name(dir)]?.fp !== fp) {
+      seen[name(dir)] = { fp, since: first ? Math.min(OLDEST_TOKEN, now) : now };
+      changed = true;
+    }
+    out.push({ name: name(dir), daysLeft: Math.floor((seen[name(dir)].since + TOKEN_LIFE_DAYS * DAY - now) / DAY) });
+  }
+  if (changed) try { writeFileSync(stateFile, JSON.stringify(seen, null, 2)); } catch {}
+  return out;
+}

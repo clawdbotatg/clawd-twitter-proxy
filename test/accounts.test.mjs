@@ -58,3 +58,32 @@ test("a login that stays dead is reported once, not on every retry", async () =>
     Date.now = realNow;
   }
 });
+
+test("a standing outage is repeated daily, not every probe", async () => {
+  const { reminder } = await import("../worker/accounts.mjs");
+  const DAY = 86400000, r = reminder(DAY);
+  r.reset(1000);
+  assert.equal(r.due(1000 + DAY - 1), false);
+  assert.equal(r.due(1000 + DAY), true);
+  assert.equal(r.due(1000 + DAY + 5), false);
+  assert.equal(r.due(1000 + 2 * DAY), true);
+});
+
+test("token logins count down a year from first sight; a new token restarts it", async () => {
+  const { mkdtempSync, writeFileSync, readFileSync } = await import("fs");
+  const { tmpdir } = await import("os");
+  const { join } = await import("path");
+  const dir = mkdtempSync(join(tmpdir(), "btt-tok-"));
+  const envFile = join(dir, "env"), stateFile = join(dir, "tokens.json");
+  process.env.HARNESS_ENV_FILE = envFile;
+  process.env.AGENT_CLAUDE_CONFIG_DIRS = "/z/tok-a,/z/plain";
+  const m = await import("../worker/accounts.mjs?tokens");
+  const DAY = 86400000, start = Date.parse("2026-12-10T00:00:00Z");
+  writeFileSync(envFile, "CLAUDE_TOKEN_TOK_A=first-token\n");
+  // Already in place at first run: counted from 2026-10-06, the oldest it can be.
+  assert.deepEqual(m.tokenDaysLeft(stateFile, start), [{ name: "tok-a", daysLeft: 300 }]);
+  assert.ok(!readFileSync(stateFile, "utf8").includes("first-token"));
+  assert.equal(m.tokenDaysLeft(stateFile, start + 280 * DAY)[0].daysLeft, 20);
+  writeFileSync(envFile, "CLAUDE_TOKEN_TOK_A=second-token\n");
+  assert.equal(m.tokenDaysLeft(stateFile, start + 280 * DAY)[0].daysLeft, 365);
+});

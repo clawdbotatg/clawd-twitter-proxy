@@ -18,7 +18,7 @@ import { generateImage } from "./image.mjs";
 import { download, framesFromMp4, generateVideo, prepareVideo, sha256, storeVideo } from "./video.mjs";
 import { postTweet, tweetMetrics } from "./twitter.mjs";
 import { newClawdTweets, recordInPostedLog, recordXReads, telegram } from "./clawdtwitter.mjs";
-import { accountNames, healthy as loginsLeft, summary as loginSummary } from "./accounts.mjs";
+import { accountNames, healthy as loginsLeft, reminder, summary as loginSummary, tokenDaysLeft } from "./accounts.mjs";
 import { AGENT_DIR, runClaude } from "./claude.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -298,6 +298,21 @@ async function scoreTweets() {
 // login works the worker reports unhealthy and the site stops selling; when
 // Claude comes back, live sessions get the lost minutes back.
 let claudeOk = true, downSince = 0, lastProbe = 0;
+// One ping per outage let a five-week outage go unseen (11-02 to 12-09), so a
+// standing outage says so again every day until it's fixed.
+const stillDown = reminder(24 * 60 * 60 * 1000);
+
+// Year-long tokens die as quietly as logins did. From 30 days out, say so weekly.
+const tokenCheck = reminder(24 * 60 * 60 * 1000), tokenNag = reminder(7 * 24 * 60 * 60 * 1000);
+function checkTokens() {
+  if (!tokenCheck.due()) return;
+  const soon = tokenDaysLeft(join(STATE, "tokens.json")).filter(t => t.daysLeft <= 30);
+  if (!soon.length || !tokenNag.due()) return;
+  const list = soon.map(t => `${t.name}: ${t.daysLeft > 0 ? `about ${t.daysLeft} days left` : "may already be expired"}`).join("\n");
+  log("TOKENS EXPIRING", list.replace(/\n/g, ", "));
+  telegram(`⏳ Claude tokens for x.larv.ai expire soon. Make new ones with \`claude setup-token\` and replace them in the harness env file.\n${list}`);
+}
+
 async function probeClaude() {
   const every = claudeOk ? 10 * 60 * 1000 : 2 * 60 * 1000;
   if (Date.now() - lastProbe < every || running > 0) return;
@@ -309,10 +324,16 @@ async function probeClaude() {
     log("claude probe failed", e.message);
   }
   ok = ok && loginsLeft();
+  if (!ok && !claudeOk && stillDown.due()) {
+    const days = Math.max(1, Math.round((Date.now() - downSince) / 86400000));
+    log("CLAUDE STILL DOWN", days, "day(s)");
+    telegram(`🔴 still down: no Claude login has worked for ${days} day(s). x.larv.ai is not selling sessions.\n${loginSummary()}`);
+  }
   if (ok === claudeOk) return;
   claudeOk = ok;
   if (!ok) {
     downSince = Date.now();
+    stillDown.reset();
     log("CLAUDE DOWN", loginSummary());
     telegram(`🔴 no Claude login works. x.larv.ai stopped selling sessions.\n${loginSummary()}`);
   } else {
@@ -334,6 +355,7 @@ async function poll() {
     await watchClawdTweets();
     await scoreTweets();
     await probeClaude();
+    checkTokens();
     if (running >= CONCURRENCY) { await sleep(500); continue; }
     let claimed;
     try {
