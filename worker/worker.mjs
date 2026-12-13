@@ -8,7 +8,7 @@
 //            reviewer sees frames + transcript → mp4 to Blob
 //   post   → guard + reviewer on the exact text → post as @clawdbotatg
 import "./env.mjs";
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { runTurn } from "./agent.mjs";
@@ -17,6 +17,7 @@ import { reviewImagePrompt, reviewTweet, reviewUpload, reviewVideo } from "./saf
 import { generateImage } from "./image.mjs";
 import { download, framesFromMp4, generateVideo, prepareVideo, sha256, storeVideo } from "./video.mjs";
 import { postTweet, tweetMetrics } from "./twitter.mjs";
+import { composerReady } from "./composer.mjs";
 import { newClawdTweets, recordInPostedLog, recordXReads, telegram } from "./clawdtwitter.mjs";
 import { accountNames, healthy as loginsLeft, reminder, summary as loginSummary, tokenDaysLeft } from "./accounts.mjs";
 import { AGENT_DIR, runClaude } from "./claude.mjs";
@@ -230,6 +231,13 @@ async function handle({ job, session, imageB64, maxTurns }) {
       if (e.notPosted || e.data || typeof e.code === "number") { // X said no / the composer stopped before Post (not ECONNRESET etc.)
         // X answered with an error: nothing posted, safe to try again.
         recordPost(session.id, null);
+        // The browser's X login is gone: recheck now, so the desk closes and this
+        // session gets its time back when the login returns.
+        if (e.signedOut) {
+          lastX = 0;
+          telegram(`❌ ${short(session.wallet)}'s tweet didn't go out (session ${session.id.slice(0, 6)}, ${Number(session.pricePaid).toLocaleString("en-US")} CV): ${e.message}.`);
+          return report({ ...base, ok: false, note: "clawd's X login is down, so your tweet didn't go out. Nothing was posted. Austin has been pinged, and your session gets its time back when it's fixed." });
+        }
         // A paid tweet that didn't go out: Austin hears about it (2026-10-01, one
         // failed silently and the session ran out before the buyer retried).
         telegram(`❌ ${short(session.wallet)}'s tweet didn't go out (session ${session.id.slice(0, 6)}, ${Number(session.pricePaid).toLocaleString("en-US")} CV): ${String(e.data?.detail || e.message).slice(0, 200)}. Nothing posted; they can retry until the session ends.`);
@@ -340,13 +348,61 @@ async function probeClaude() {
     const lost = Date.now() - downSince;
     log("claude back after", Math.round(lost / 1000), "s");
     try {
-      const { extended } = await api("/api/worker/extend", { ms: lost });
+      const { extended } = await api("/api/worker/extend", { ms: Math.min(lost, MAX_EXTEND_MS) });
       telegram(`🟢 Claude is back (down ${Math.round(lost / 60000)} min). x.larv.ai is selling again; ${extended} live session(s) got the time back.`);
     } catch (e) {
       log("extend failed", e.message);
     }
   }
 }
+
+// X health. $CLAWD tweets post through a Chrome window signed in as
+// @clawdbotatg (composer.mjs). Nothing else keeps that browser running or
+// signed in, so check it here: at start (which also launches it after a
+// reboot), every 30 minutes, every 2 while down. Down = the desk stops
+// selling, same as a dead Claude. A signed-out browser counts at once; a page
+// that didn't load has to fail twice in a row.
+const X_DOWN = join(STATE, "x-down.json"); // outage start, kept across restarts
+let xOk = true, xDownSince = 0, xFails = 0, lastX = 0;
+try { xDownSince = JSON.parse(readFileSync(X_DOWN, "utf8")).since; xOk = false; } catch {}
+const xStillDown = reminder(24 * 60 * 60 * 1000);
+const X_FIX = "Sign in to x.com as @clawdbotatg in clawd's Chrome on the Mac (the window on port 18800). The worker notices within 2 minutes.";
+
+async function probeX() {
+  const every = xOk && !xFails ? 30 * 60 * 1000 : 2 * 60 * 1000;
+  if (Date.now() - lastX < every) return;
+  lastX = Date.now();
+  const r = await composerReady().catch(e => ({ ok: false, why: e.message, sure: false }));
+  xFails = r.ok ? 0 : xFails + 1;
+  const ok = r.ok || (xOk && !r.sure && xFails < 2);
+  if (!r.ok) log("x probe failed", r.why);
+  if (!ok && !xOk && xStillDown.due()) {
+    const days = Math.max(1, Math.round((Date.now() - xDownSince) / 86400000));
+    log("X STILL DOWN", days, "day(s)");
+    telegram(`🔴 still down: clawd's X login hasn't worked for ${days} day(s) (${r.why}). x.larv.ai is not selling sessions.\n${X_FIX}`);
+  }
+  if (ok === xOk) return;
+  xOk = ok;
+  if (!ok) {
+    xDownSince = Date.now();
+    writeFileSync(X_DOWN, JSON.stringify({ since: xDownSince }));
+    xStillDown.reset();
+    log("X DOWN", r.why);
+    telegram(`🔴 ${r.why}. $CLAWD tweets can't post, so x.larv.ai stopped selling sessions.\n${X_FIX}`);
+  } else {
+    const lost = Date.now() - xDownSince;
+    rmSync(X_DOWN, { force: true });
+    log("x back after", Math.round(lost / 1000), "s");
+    try {
+      const { extended } = await api("/api/worker/extend", { ms: Math.min(lost, MAX_EXTEND_MS) });
+      telegram(`🟢 clawd's X login is back (down ${Math.round(lost / 60000)} min). x.larv.ai is selling again; ${extended} live session(s) got the time back.`);
+    } catch (e) {
+      log("extend failed", e.message);
+    }
+  }
+}
+// The site refuses a longer give-back (app/api/worker/extend).
+const MAX_EXTEND_MS = 7 * 24 * 60 * 60 * 1000;
 
 async function poll() {
   newClawdTweets(); // prime the offset: start at the end of the log
@@ -355,11 +411,12 @@ async function poll() {
     await watchClawdTweets();
     await scoreTweets();
     await probeClaude();
+    await probeX();
     checkTokens();
     if (running >= CONCURRENCY) { await sleep(500); continue; }
     let claimed;
     try {
-      claimed = await api("/api/worker/claim", { paused: existsSync(PAUSE_FILE), healthy: claudeOk && loginsLeft() });
+      claimed = await api("/api/worker/claim", { paused: existsSync(PAUSE_FILE), healthy: claudeOk && loginsLeft() && xOk });
     } catch (e) {
       log("claim failed", e.message);
       await sleep(10_000);

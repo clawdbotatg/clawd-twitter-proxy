@@ -44,6 +44,16 @@ async function connect() {
   throw notPosted("clawd's browser didn't start");
 }
 
+// X keeps the session in this cookie. Without it every compose page is the sign-in wall.
+export const signedIn = cookies => cookies.some(c => c.name === "auth_token" && c.value);
+const SIGNED_OUT = "@clawdbotatg is signed out of X in clawd's Chrome";
+
+function signedOut() {
+  const e = notPosted(SIGNED_OUT);
+  e.signedOut = true;
+  return e;
+}
+
 // Where a failed attempt's screenshot goes (gitignored), so a bail can be read later.
 const SHOTS = new URL("./state/composer/", import.meta.url).pathname;
 
@@ -57,6 +67,44 @@ export function composerPost(text, jpegB64, findPosted, mp4 = null) {
   return run;
 }
 
+// Can a $CLAWD tweet post right now? Starts the browser if it isn't up, then
+// opens the composer the way a post does and stops before typing. The worker
+// asks this on a timer so a dead X login closes the desk (2026-12-12: the
+// browser hadn't run since a reboot, came up signed out, and a buyer found out
+// at the Post click). → { ok, why, sure }; `sure` = signed out, not a flaky page.
+export function composerReady() {
+  const run = chain.then(ready);
+  chain = run.catch(() => {});
+  return run;
+}
+
+async function ready() {
+  let browser;
+  try {
+    browser = await connect();
+  } catch (e) {
+    return { ok: false, why: e.message, sure: false };
+  }
+  try {
+    const ctx = browser.contexts()[0];
+    if (!signedIn(await ctx.cookies("https://x.com"))) return { ok: false, why: SIGNED_OUT, sure: true };
+    const page = await ctx.newPage();
+    try {
+      await page.goto("https://x.com/compose/post", { waitUntil: "domcontentloaded", timeout: 30_000 });
+      await page.locator('[role="dialog"] [data-testid="tweetTextarea_0"]').waitFor({ timeout: 20_000 });
+      return { ok: true };
+    } catch {
+      return { ok: false, why: "X's composer didn't open", sure: false };
+    } finally {
+      await page.close({ runBeforeUnload: false }).catch(() => {});
+    }
+  } catch (e) {
+    return { ok: false, why: e.message, sure: false };
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
 // X's composer is flaky (2026-10-01: the chart card didn't show in time once,
 // and the paid tweet never went out). Everything before Post is a dry run, so a
 // notPosted bail gets one more go on a fresh page. A failure after the Post
@@ -65,7 +113,7 @@ async function postWithRetry(text, jpegB64, findPosted, mp4) {
   try {
     return await post(text, jpegB64, 1, findPosted, mp4);
   } catch (e) {
-    if (!e.notPosted || e.afterClick) throw e;
+    if (!e.notPosted || e.afterClick || e.signedOut) throw e;
     try {
       return await post(text, jpegB64, 2, findPosted, mp4);
     } catch (e2) {
@@ -79,7 +127,12 @@ const flat = s => s.replace(/\s+/g, " ").trim();
 
 async function post(text, jpegB64, attempt, findPosted, mp4) {
   const browser = await connect();
-  const page = await browser.contexts()[0].newPage();
+  const ctx = browser.contexts()[0];
+  if (!signedIn(await ctx.cookies("https://x.com").catch(() => []))) {
+    await browser.close().catch(() => {});
+    throw signedOut();
+  }
+  const page = await ctx.newPage();
   try {
     await page.goto("https://x.com/compose/post", { waitUntil: "domcontentloaded", timeout: 30_000 });
     const dialog = page.locator('[role="dialog"]');
@@ -87,7 +140,8 @@ async function post(text, jpegB64, attempt, findPosted, mp4) {
     try {
       await box.waitFor({ timeout: 20_000 });
     } catch {
-      throw notPosted("X's composer didn't open (is @clawdbotatg still signed in?)");
+      if (/\/(login|onboarding)\b/.test(page.url())) throw signedOut();
+      throw notPosted("X's composer didn't open");
     }
     await box.click();
 

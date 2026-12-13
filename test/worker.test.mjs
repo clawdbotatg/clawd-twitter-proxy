@@ -123,3 +123,11 @@ test("$CLAWD tweets go through X's composer (to pick our token)", async () => {
   assert.ok(needsComposer("$clawd."));
   assert.ok(!needsComposer("$CLAWDX and clawd"));
 });
+
+test("the browser counts as signed in to X only with a session cookie", async () => {
+  const { signedIn } = await import("../worker/composer.mjs");
+  assert.ok(signedIn([{ name: "guest_id", value: "v1" }, { name: "auth_token", value: "abc" }]));
+  assert.ok(!signedIn([{ name: "guest_id", value: "v1" }, { name: "g_state", value: "{}" }]));
+  assert.ok(!signedIn([{ name: "auth_token", value: "" }]));
+  assert.ok(!signedIn([]));
+});
