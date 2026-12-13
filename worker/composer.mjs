@@ -6,7 +6,8 @@
 // Fails closed: if our token isn't in the dropdown, or the box doesn't hold
 // exactly the tweet, nothing is posted (err.notPosted). Only after the Post
 // click is the outcome uncertain.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { chromium } from "playwright-core";
 import { CLAWD_TOKEN } from "./guard.mjs";
@@ -48,6 +49,39 @@ async function connect() {
 export const signedIn = cookies => cookies.some(c => c.name === "auth_token" && c.value);
 const SIGNED_OUT = "@clawdbotatg is signed out of X in clawd's Chrome";
 
+// A spare copy of the X login, in the macOS Keychain. Chrome 158 threw away
+// every cookie in this profile on its first launch (2026-12-12: it changed the
+// cookie key for profiles outside Chrome's default folder), and only a human
+// with the phone could sign back in. Saved after each good check, put back
+// when the browser turns up signed out. Never on disk, never in the repo.
+const SPARE = { service: "clawd-x-session", account: "clawdbotatg" };
+const KEEP = ["auth_token", "ct0", "twid", "kdt"];
+const sha = s => createHash("sha256").update(s).digest("hex");
+let savedSha = "", deadSha = "";
+
+export async function saveLogin(ctx, { url = "https://x.com", names = KEEP, spare = SPARE } = {}) {
+  const keep = (await ctx.cookies(url)).filter(c => names.includes(c.name))
+    .map(({ name, value, domain, path, expires, httpOnly, secure, sameSite }) => ({ name, value, domain, path, expires, httpOnly, secure, sameSite }));
+  if (!keep.length) return false;
+  const blob = Buffer.from(JSON.stringify(keep)).toString("base64");
+  if (sha(blob) === savedSha) return false;
+  // Through stdin: a secret on a command line shows in `ps`.
+  const r = spawnSync("/usr/bin/security", ["-i"], { input: `add-generic-password -U -s ${spare.service} -a ${spare.account} -w ${blob}\n` });
+  if (r.status !== 0) throw new Error("couldn't save the X login to the Keychain");
+  savedSha = sha(blob);
+  return true;
+}
+
+/** Puts the saved login back. → a tag for that copy, or "" when there is none
+ * (or it's the one already known dead). */
+export async function restoreLogin(ctx, { spare = SPARE } = {}) {
+  const r = spawnSync("/usr/bin/security", ["find-generic-password", "-s", spare.service, "-a", spare.account, "-w"], { encoding: "utf8" });
+  const blob = r.status === 0 ? r.stdout.trim() : "";
+  if (!blob || sha(blob) === deadSha) return "";
+  await ctx.addCookies(JSON.parse(Buffer.from(blob, "base64").toString()));
+  return sha(blob);
+}
+
 function signedOut() {
   const e = notPosted(SIGNED_OUT);
   e.signedOut = true;
@@ -87,13 +121,23 @@ async function ready() {
   }
   try {
     const ctx = browser.contexts()[0];
-    if (!signedIn(await ctx.cookies("https://x.com"))) return { ok: false, why: SIGNED_OUT, sure: true };
+    let restored = "";
+    if (!signedIn(await ctx.cookies("https://x.com"))) {
+      restored = await restoreLogin(ctx).catch(() => "");
+      if (!restored) return { ok: false, why: SIGNED_OUT, sure: true };
+    }
     const page = await ctx.newPage();
     try {
       await page.goto("https://x.com/compose/post", { waitUntil: "domcontentloaded", timeout: 30_000 });
       await page.locator('[role="dialog"] [data-testid="tweetTextarea_0"]').waitFor({ timeout: 20_000 });
-      return { ok: true };
+      const saved = await saveLogin(ctx).catch(e => (console.log(new Date().toISOString(), e.message), false));
+      return { ok: true, restored: !!restored, saved };
     } catch {
+      // X answered a dead session with its sign-in wall.
+      if (restored || /\/(login|onboarding)\b/.test(page.url())) {
+        if (restored) deadSha = restored;
+        return { ok: false, why: restored ? `${SIGNED_OUT}, and the saved login no longer works` : SIGNED_OUT, sure: true };
+      }
       return { ok: false, why: "X's composer didn't open", sure: false };
     } finally {
       await page.close({ runBeforeUnload: false }).catch(() => {});
@@ -128,7 +172,7 @@ const flat = s => s.replace(/\s+/g, " ").trim();
 async function post(text, jpegB64, attempt, findPosted, mp4) {
   const browser = await connect();
   const ctx = browser.contexts()[0];
-  if (!signedIn(await ctx.cookies("https://x.com").catch(() => []))) {
+  if (!signedIn(await ctx.cookies("https://x.com").catch(() => [])) && !(await restoreLogin(ctx).catch(() => ""))) {
     await browser.close().catch(() => {});
     throw signedOut();
   }

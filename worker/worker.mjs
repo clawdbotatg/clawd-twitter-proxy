@@ -361,7 +361,8 @@ async function probeClaude() {
 // signed in, so check it here: at start (which also launches it after a
 // reboot), every 30 minutes, every 2 while down. Down = the desk stops
 // selling, same as a dead Claude. A signed-out browser counts at once; a page
-// that didn't load has to fail twice in a row.
+// that didn't load has to fail twice in a row. Each good check saves the login
+// to the Keychain; a signed-out browser gets that copy back before we give up.
 const X_DOWN = join(STATE, "x-down.json"); // outage start, kept across restarts
 let xOk = true, xDownSince = 0, xFails = 0, lastX = 0;
 try { xDownSince = JSON.parse(readFileSync(X_DOWN, "utf8")).since; xOk = false; } catch {}
@@ -376,6 +377,11 @@ async function probeX() {
   xFails = r.ok ? 0 : xFails + 1;
   const ok = r.ok || (xOk && !r.sure && xFails < 2);
   if (!r.ok) log("x probe failed", r.why);
+  if (r.saved) log("x login saved to the Keychain");
+  if (r.restored) {
+    log("X LOGIN RESTORED from the Keychain");
+    telegram("🔁 clawd's Chrome lost its X login. The worker put the saved one back and the composer opens again.");
+  }
   if (!ok && !xOk && xStillDown.due()) {
     const days = Math.max(1, Math.round((Date.now() - xDownSince) / 86400000));
     log("X STILL DOWN", days, "day(s)");
