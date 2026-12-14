@@ -13,7 +13,7 @@ import { chromium } from "playwright-core";
 import { CLAWD_TOKEN } from "./guard.mjs";
 
 const CDP = process.env.CLAWD_CHROME_CDP || "http://127.0.0.1:18800";
-const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const CHROME_APP = "/Applications/Google Chrome.app";
 const PROFILE = process.env.CLAWD_CHROME_PROFILE || `${process.env.HOME}/.openclaw/browser/openclaw/user-data`;
 const CASHTAG_RE = /\$CLAWD\b/gi;
 // The dropdown shows the address shortened: "0x9f86…6b07".
@@ -31,10 +31,15 @@ async function connect() {
   try {
     return await chromium.connectOverCDP(CDP);
   } catch {}
-  // Same launch as the credential store's; detached so a worker restart doesn't kill it.
+  // Started HIDDEN and in the background (`open -g -j`): this browser is a tool,
+  // nobody looks at it. Launched plainly it put a window on screen, and with no
+  // window left open every 2-minute check made a new one — over a live call
+  // (2026-12-14). Hidden, its one window stays open and out of sight, and our
+  // pages are tabs in it. To sign in by hand: Cmd-Tab to the second Chrome.
+  // `-n`: a second copy next to the user's own Chrome, which uses the same app.
   const port = new URL(CDP).port;
-  spawn(CHROME, [`--user-data-dir=${PROFILE}`, "--profile-directory=Default", `--remote-debugging-port=${port}`,
-    "--remote-allow-origins=*", "--no-first-run"],
+  spawn("/usr/bin/open", ["-g", "-j", "-n", "-a", CHROME_APP, "--args", `--user-data-dir=${PROFILE}`,
+    "--profile-directory=Default", `--remote-debugging-port=${port}`, "--remote-allow-origins=*", "--no-first-run"],
   { detached: true, stdio: "ignore", env: { HOME: process.env.HOME, PATH: "/usr/bin:/bin", USER: process.env.USER } }).unref();
   for (let i = 0; i < 40; i++) {
     await new Promise(r => setTimeout(r, 500));
