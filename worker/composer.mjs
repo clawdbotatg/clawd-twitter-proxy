@@ -107,7 +107,7 @@ export function composerPost(text, jpegB64, findPosted, mp4 = null) {
 }
 
 // Can a $CLAWD tweet post right now? Starts the browser if it isn't up, then
-// opens the composer the way a post does and stops before typing. The worker
+// loads the composer in a hidden tab and stops before typing. The worker
 // asks this on a timer so a dead X login closes the desk (2026-12-12: the
 // browser hadn't run since a reboot, came up signed out, and a buyer found out
 // at the Post click). → { ok, why, sure }; `sure` = signed out, not a flaky page.
@@ -115,6 +115,65 @@ export function composerReady() {
   const run = chain.then(ready);
   chain = run.catch(() => {});
   return run;
+}
+
+const WALL_RE = /\/(login|onboarding)\b/;
+
+// The health check's look at the composer, in a HIDDEN tab (Chrome's
+// Target.createTarget {hidden}): a real tab in the signed-in browser that is in
+// no window, so nothing shows on screen whatever state the browser is in. The
+// first version opened an ordinary tab, and when this Chrome had been started
+// with no window that made one pop up every 30 minutes (2026-12-15). A hidden
+// tab gets X's narrow layout: the composer is a full page, not a dialog.
+// → "open" | "wall" (sign-in page) | "none"; throws when hidden tabs aren't there.
+async function lookHidden() {
+  const { webSocketDebuggerUrl } = await (await fetch(`${CDP}/json/version`, { signal: AbortSignal.timeout(5000) })).json();
+  const ws = new WebSocket(webSocketDebuggerUrl);
+  const waiting = new Map();
+  let n = 0, targetId;
+  const send = (method, params = {}, sessionId) => new Promise((ok, no) => {
+    const id = ++n;
+    const t = setTimeout(() => (waiting.delete(id), no(new Error(`${method} timed out`))), 10_000);
+    waiting.set(id, r => (clearTimeout(t), r.error ? no(new Error(r.error.message)) : ok(r.result)));
+    ws.send(JSON.stringify({ id, method, params, sessionId }));
+  });
+  ws.onmessage = m => {
+    const d = JSON.parse(m.data);
+    const got = d.id && waiting.get(d.id);
+    if (got) (waiting.delete(d.id), got(d));
+  };
+  try {
+    await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = () => no(new Error("no CDP socket")); });
+    ({ targetId } = await send("Target.createTarget", { url: "about:blank", hidden: true }));
+    const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+    await send("Page.navigate", { url: "https://x.com/compose/post" }, sessionId);
+    const expr = `JSON.stringify([location.href, !!document.querySelector('[data-testid="tweetTextarea_0"]')])`;
+    for (const end = Date.now() + 30_000; Date.now() < end;) {
+      await new Promise(r => setTimeout(r, 500));
+      const r = await send("Runtime.evaluate", { expression: expr, returnByValue: true }, sessionId).catch(() => null);
+      const [url, box] = r?.result?.value ? JSON.parse(r.result.value) : [];
+      if (box) return "open";
+      if (url && WALL_RE.test(new URL(url).pathname)) return "wall";
+    }
+    return "none";
+  } finally {
+    if (targetId) await send("Target.closeTarget", { targetId }).catch(() => {});
+    ws.close();
+  }
+}
+
+// The same look in an ordinary tab, the way a post opens it.
+async function lookOnScreen(ctx) {
+  const page = await ctx.newPage();
+  try {
+    await page.goto("https://x.com/compose/post", { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await page.locator('[role="dialog"] [data-testid="tweetTextarea_0"]').waitFor({ timeout: 20_000 });
+    return "open";
+  } catch {
+    return WALL_RE.test(page.url()) ? "wall" : "none";
+  } finally {
+    await page.close({ runBeforeUnload: false }).catch(() => {});
+  }
 }
 
 async function ready() {
@@ -131,22 +190,18 @@ async function ready() {
       restored = await restoreLogin(ctx).catch(() => "");
       if (!restored) return { ok: false, why: SIGNED_OUT, sure: true };
     }
-    const page = await ctx.newPage();
-    try {
-      await page.goto("https://x.com/compose/post", { waitUntil: "domcontentloaded", timeout: 30_000 });
-      await page.locator('[role="dialog"] [data-testid="tweetTextarea_0"]').waitFor({ timeout: 20_000 });
+    // Hidden tab first; the on-screen one only if this Chrome can't make one.
+    const seen = await lookHidden().catch(() => "") || await lookOnScreen(ctx);
+    if (seen === "open") {
       const saved = await saveLogin(ctx).catch(e => (console.log(new Date().toISOString(), e.message), false));
       return { ok: true, restored: !!restored, saved };
-    } catch {
-      // X answered a dead session with its sign-in wall.
-      if (restored || /\/(login|onboarding)\b/.test(page.url())) {
-        if (restored) deadSha = restored;
-        return { ok: false, why: restored ? `${SIGNED_OUT}, and the saved login no longer works` : SIGNED_OUT, sure: true };
-      }
-      return { ok: false, why: "X's composer didn't open", sure: false };
-    } finally {
-      await page.close({ runBeforeUnload: false }).catch(() => {});
     }
+    // X answered a dead session with its sign-in wall.
+    if (restored || seen === "wall") {
+      if (restored) deadSha = restored;
+      return { ok: false, why: restored ? `${SIGNED_OUT}, and the saved login no longer works` : SIGNED_OUT, sure: true };
+    }
+    return { ok: false, why: "X's composer didn't open", sure: false };
   } catch (e) {
     return { ok: false, why: e.message, sure: false };
   } finally {
